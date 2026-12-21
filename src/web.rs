@@ -622,3 +622,17 @@ pub fn open_page(url: &str) -> Result<(), String> {
     let url = if EMBEDDED.get() && url.starts_with("guide/") { &format!("{}/{url}", base.trim_end_matches('/')) } else { url };
     window.open_with_url_and_target(url, "_blank").map(|_| ()).map_err(|_| tr!("the browser didn't open {url}", url = url).to_string())
 }
+
+/// Hand changes to the native input pass without borrowing an active frame.
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = setAppearance)]
+pub fn set_appearance(percent: u16, dark: bool) {
+    if !(100..=125).contains(&percent) {
+        return;
+    }
+    CTX.with_borrow(|slot| {
+        if let Some(ctx) = slot {
+            ctx.data_mut(|data| data.insert_temp(eframe::egui::Id::unique("page-appearance"), (percent, dark)));
+            ctx.request_repaint();
+        }
+    });
+}

@@ -4805,6 +4805,14 @@ impl eframe::App for App {
     /// Screenshots only: a click where `shot_click` says, pressed and released over two frames
     /// before they begin, as a person's would be, then a scroll to the end of what it opened.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some((percent, dark)) = ctx.data_mut(|data| data.remove_temp::<(u16, bool)>(egui::Id::unique("page-appearance"))) {
+            self.prefs.theme_follows_system = Some(false);
+            self.prefs.theme = if dark { crate::theme::Palette::Graphite } else { crate::theme::Palette::Light };
+            self.prefs.ui_scale = f32::from(percent) / 100.0;
+            self.apply_theme(ctx);
+            ctx.set_zoom_factor(self.prefs.ui_scale);
+        }
         let Some(at) = self.shot_click.get() else { return };
         // Press, release, then scroll what opened to its end (a menu's last items).
         self.shot_step += 1;
