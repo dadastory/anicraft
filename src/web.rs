@@ -40,6 +40,13 @@ const MAX_PICK_BYTES: f64 = 512.0 * 1024.0 * 1024.0;
 pub type ReadFiles = Vec<(String, Result<Vec<u8>, String>)>;
 
 thread_local! {
+    // Install eframe's panic hook once for the lifetime of this module.
+    static WEB: eframe::WebRunner = eframe::WebRunner::new();
+    static ACTIVE: RefCell<Option<web_sys::HtmlCanvasElement>> = const { RefCell::new(None) };
+    static MOUNTING: Cell<bool> = const { Cell::new(false) };
+    static EMBEDDED: Cell<bool> = const { Cell::new(false) };
+    static GENERATION: Cell<u64> = const { Cell::new(0) };
+    static PICKER: RefCell<Option<Closure<dyn FnMut()>>> = const { RefCell::new(None) };
     /// Files the picker delivered, waiting for the next frame.
     static PICKED: RefCell<Vec<Picked>> = const { RefCell::new(Vec::new()) };
     /// The editor's context, to wake it when something arrives.
@@ -57,20 +64,21 @@ thread_local! {
 
 /// Starts the editor on the page's canvas.
 pub fn start() {
-    let mac = web_sys::window().and_then(|w| w.navigator().user_agent().ok()).is_some_and(|ua| ua.contains("Mac"));
-    crate::platform::set_web_on_mac(mac);
-    guard_leaving();
-    wasm_bindgen_futures::spawn_local(async {
-        match run().await {
-            Ok(()) => {
+    let Some(target) = canvas().filter(|c| !hosted(c)) else { return };
+    configure();
+    wasm_bindgen_futures::spawn_local(async move {
+        let runner = WEB.with(Clone::clone);
+        match run(&runner, target, GENERATION.get()).await {
+            Ok(canvas) => {
+                ACTIVE.set(Some(canvas));
                 if let Some(el) = element(LOADING_ID) {
                     el.remove();
                 }
             }
             Err(e) => {
+                runner.destroy();
                 web_sys::console::error_1(&JsValue::from_str(&e));
                 if let Some(el) = element(LOADING_ID) {
-                    // i18n-exempt: the page's own loading text, before the interface (and its language) starts
                     el.set_text_content(Some(&format!("AniCraft could not start in this browser: {e}")));
                 }
             }
@@ -78,18 +86,116 @@ pub fn start() {
     });
 }
 
-async fn run() -> Result<(), String> {
-    // i18n-exempt: for the console and the page's loading text, before the interface starts
-    let canvas = element(CANVAS_ID).ok_or("the page has no canvas for AniCraft")?.dyn_into::<web_sys::HtmlCanvasElement>().map_err(|_| "the AniCraft element is not a canvas")?;
+fn configure() {
+    let mac = web_sys::window().and_then(|w| w.navigator().user_agent().ok()).is_some_and(|ua| ua.contains("Mac"));
+    crate::platform::set_web_on_mac(mac);
+}
+
+fn canvas() -> Option<web_sys::HtmlCanvasElement> {
+    element(CANVAS_ID)?.dyn_into().ok()
+}
+
+fn hosted(canvas: &web_sys::HtmlCanvasElement) -> bool {
+    canvas.get_attribute("data-host").as_deref() == Some("page")
+}
+
+#[wasm_bindgen]
+pub fn mount() -> js_sys::Promise {
+    let Some(target) = canvas().filter(hosted) else { return js_sys::Promise::reject(&"missing canvas".into()) };
+    if ACTIVE.with_borrow(Option::is_some) || MOUNTING.replace(true) {
+        return js_sys::Promise::reject(&"canvas unavailable".into());
+    }
+    configure();
+    EMBEDDED.set(true);
+    let generation = GENERATION.get();
+    wasm_bindgen_futures::future_to_promise(async move {
+        let runner = WEB.with(Clone::clone);
+        let result = run(&runner, target, generation).await;
+        MOUNTING.set(false);
+        match result {
+            Ok(canvas) => {
+                ACTIVE.set(Some(canvas));
+                Ok(JsValue::UNDEFINED)
+            }
+            Err(_) => {
+                runner.destroy();
+                destroy();
+                Err("canvas unavailable".into())
+            }
+        }
+    })
+}
+
+#[wasm_bindgen]
+pub fn destroy() {
+    GENERATION.set(GENERATION.get().wrapping_add(1));
+    if ACTIVE.take().is_some() {
+        WEB.with(eframe::WebRunner::destroy);
+    }
+    EMBEDDED.set(false);
+    dismiss_picker();
+    CTX.take();
+    UNSAVED.set(false);
+    PICKED.take();
+    LIVE.take();
+    DRAG_POS.set(None);
+    DROPPED.take();
+    anicraft_engine::vfs::take_written();
+}
+
+#[wasm_bindgen]
+pub fn request(method: &str, params: JsValue) -> Result<JsValue, JsValue> {
+    use serde_json::{Value, json};
+    let text = js_sys::JSON::stringify(&params)?.as_string().ok_or("invalid request")?;
+    let payload: Value = serde_json::from_str(&text).map_err(|_| "invalid request")?;
+    let canvas = ACTIVE.with_borrow(Clone::clone).ok_or("not mounted")?;
+    let runner = WEB.with(Clone::clone);
+    if !EMBEDDED.get() || !hosted(&canvas) || element(CANVAS_ID).as_ref() != Some(canvas.as_ref()) {
+        return Err("not mounted".into());
+    }
+    let mut app = runner.app_mut::<crate::app::App>().ok_or("not ready")?;
+    if app.start.is_some() || app.modal_open() {
+        return Err("no active document".into());
+    }
+    let result = match method {
+        "document.inspect" if payload == json!({}) => {
+            // Return only the non-content fields of doc.info for the foreground tab.
+            let s = &app.s;
+            json!({
+                "stage": {"width": s.doc.stage.width, "height": s.doc.stage.height, "fps": s.doc.stage.fps},
+                "frames": s.frame_count(), "frame": s.frame, "revision": s.revision, "dirty": s.is_dirty(),
+                "history": {"undo": s.history().undo_len(), "redo": s.history().redo_len()}
+            })
+        }
+        "engine.execute" => {
+            let cmd = payload["command"].as_str().ok_or("invalid command")?;
+            if !matches!(cmd, "edit.undo" | "edit.redo") || payload != json!({"command":cmd, "params":{}}) {
+                return Err("invalid command".into());
+            }
+            app.perform(cmd, json!({})).ok_or("command unavailable")?;
+            repaint();
+            json!({"command": cmd, "revision": app.s.revision, "dirty": app.s.is_dirty()})
+        }
+        _ => return Err("invalid request".into()),
+    };
+    js_sys::JSON::parse(&result.to_string())
+}
+
+async fn run(runner: &eframe::WebRunner, canvas: web_sys::HtmlCanvasElement, generation: u64) -> Result<web_sys::HtmlCanvasElement, String> {
+    if generation != GENERATION.get() || element(CANVAS_ID).as_ref() != Some(canvas.as_ref()) {
+        return Err("closed".into());
+    }
     // Text needs a face to lay out with, and a page can't see the computer's fonts.
     anicraft_engine::text::Fonts::register(fonts());
     let session = anicraft_engine::Session::new(anicraft_engine::doc::sample::demo());
-    track_drags(&canvas);
-    eframe::WebRunner::new()
+    runner
         .start(
-            canvas,
+            canvas.clone(),
             eframe::WebOptions::default(),
             Box::new(move |cc| {
+                if generation != GENERATION.get() {
+                    return Err("closed".into());
+                }
                 CTX.with(|c| *c.borrow_mut() = Some(cc.egui_ctx.clone()));
                 let mut app = crate::app::App::new(cc, session, None);
                 // The start screen, unless it was switched off (ADR 0059).
@@ -100,14 +206,21 @@ async fn run() -> Result<(), String> {
             }),
         )
         .await
-        .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))
+        .map_err(|e| e.as_string().unwrap_or_else(|| format!("{e:?}")))?;
+    if generation != GENERATION.get() || element(CANVAS_ID).as_ref() != Some(canvas.as_ref()) {
+        return Err("closed".into());
+    }
+    track_drags(&canvas, runner);
+    guard_leaving(runner);
+    Ok(canvas)
 }
 
 /// The embedded interface faces, or egui's own (in every build) when there are none.
 fn fonts() -> Vec<Arc<[u8]>> {
     let mut faces = crate::theme::embedded_fonts();
     if faces.is_empty()
-        && let Some(f) = egui::FontDefinitions::default().font_data.get("Ubuntu-Light") // i18n-exempt: a font key
+        && let Some(f) = egui::FontDefinitions::default().font_data.get("Ubuntu-Light")
+    // i18n-exempt: a font key
     {
         faces.push(Arc::from((*f.font).as_ref()));
     }
@@ -138,30 +251,41 @@ pub fn pick_file(cmd: &'static str, exts: &[&str]) {
     let Some(doc) = document() else { return };
     let Some(body) = doc.body() else { return };
     // One picker at a time: a cancelled one is still on the page.
-    if let Some(old) = doc.get_element_by_id(PICKER_ID) {
-        old.remove();
-    }
+    dismiss_picker();
     let Some(input) = doc.create_element("input").ok().and_then(|e| e.dyn_into::<web_sys::HtmlInputElement>().ok()) else { return };
     input.set_type("file");
     input.set_id(PICKER_ID);
     input.set_accept(&exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(","));
     let _ = input.style().set_property("display", "none");
     let picker = input.clone();
-    let on_change = Closure::once_into_js(move || {
+    let generation = GENERATION.get();
+    let on_change = Closure::once(move || {
         let file = picker.files().and_then(|l| l.get(0));
         picker.remove();
         if let Some(file) = file {
-            wasm_bindgen_futures::spawn_local(read_picked(cmd, file));
+            wasm_bindgen_futures::spawn_local(read_picked(cmd, file, generation));
         }
     });
-    input.set_onchange(Some(on_change.unchecked_ref()));
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    PICKER.set(Some(on_change));
     // Some browsers only open pickers that are on the page.
     if body.append_child(&input).is_ok() {
         input.click();
     }
 }
 
-async fn read_picked(cmd: &'static str, file: web_sys::File) {
+fn dismiss_picker() {
+    if PICKER.with_borrow(Option::is_none) {
+        return;
+    }
+    if let Some(old) = element(PICKER_ID).and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok()) {
+        old.set_onchange(None);
+        old.remove();
+    }
+    PICKER.take();
+}
+
+async fn read_picked(cmd: &'static str, file: web_sys::File, generation: u64) {
     let name = file.name();
     let data = if file.size() > MAX_PICK_BYTES {
         // Shown in the status bar: "Could not open {name}: {e}".
@@ -172,6 +296,9 @@ async fn read_picked(cmd: &'static str, file: web_sys::File) {
             Err(_) => Err(tr!("the browser could not read it").to_string()),
         }
     };
+    if GENERATION.get() != generation {
+        return;
+    }
     PICKED.with(|p| p.borrow_mut().push(Picked { cmd, name, data }));
     repaint();
 }
@@ -186,19 +313,13 @@ pub fn take_picked() -> Option<Picked> {
 
 /// Keeps where the pointer is while files are dragged over the canvas (eframe's own listener
 /// tells egui only that files hover, ADR 0059).
-fn track_drags(canvas: &web_sys::HtmlCanvasElement) {
+fn track_drags(canvas: &web_sys::HtmlCanvasElement, runner: &eframe::WebRunner) {
     let target = canvas.clone();
-    let on_over = Closure::<dyn FnMut(web_sys::DragEvent)>::new(move |e: web_sys::DragEvent| {
+    let _ = runner.add_event_listener(canvas, "dragover", move |e: web_sys::DragEvent, _| {
         let r = target.get_bounding_client_rect();
         DRAG_POS.with(|p| p.set(Some((e.client_x() as f32 - r.left() as f32, e.client_y() as f32 - r.top() as f32))));
     });
-    if canvas.add_event_listener_with_callback("dragover", on_over.as_ref().unchecked_ref()).is_ok() {
-        on_over.forget();
-    }
-    let on_leave = Closure::<dyn FnMut(web_sys::DragEvent)>::new(|_e: web_sys::DragEvent| DRAG_POS.with(|p| p.set(None)));
-    if canvas.add_event_listener_with_callback("dragleave", on_leave.as_ref().unchecked_ref()).is_ok() {
-        on_leave.forget();
-    }
+    let _ = runner.add_event_listener(canvas, "dragleave", |_e: web_sys::DragEvent, _| DRAG_POS.set(None));
 }
 
 /// Where the pointer was over the canvas during the drag, in CSS pixels.
@@ -217,6 +338,7 @@ pub fn read_dropped(files: Vec<web_sys::File>) -> u64 {
         t.set(t.get().wrapping_add(1));
         t.get()
     });
+    let generation = GENERATION.get();
     wasm_bindgen_futures::spawn_local(async move {
         let mut out = Vec::with_capacity(files.len());
         for file in files {
@@ -229,6 +351,9 @@ pub fn read_dropped(files: Vec<web_sys::File>) -> u64 {
                     Err(_) => Err(tr!("the browser could not read it").to_string()),
                 }
             };
+            if GENERATION.get() != generation {
+                return;
+            }
             out.push((name, data));
         }
         DROPPED.with(|d| d.borrow_mut().push((ticket, out)));
@@ -285,23 +410,23 @@ pub fn set_unsaved(unsaved: bool) {
 }
 
 /// The browser asks "Leave site?" while there are unsaved changes.
-fn guard_leaving() {
+fn guard_leaving(runner: &eframe::WebRunner) {
     let Some(window) = web_sys::window() else { return };
-    let on_leave = Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(|e: web_sys::BeforeUnloadEvent| {
+    let _ = runner.add_event_listener(&window, "beforeunload", |e: web_sys::BeforeUnloadEvent, _| {
         if UNSAVED.with(Cell::get) {
             e.prevent_default();
             e.set_return_value(tr!("You have unsaved changes."));
         }
     });
-    if window.add_event_listener_with_callback("beforeunload", on_leave.as_ref().unchecked_ref()).is_ok() {
-        // Lives as long as the page.
-        on_leave.forget();
-    }
 }
 
 // ----- storage ----------------------------------------------------------------------------------
 
 fn storage() -> Option<web_sys::Storage> {
+    // Never restore another account's documents from shared origin storage.
+    if EMBEDDED.get() {
+        return None;
+    }
     web_sys::window()?.local_storage().ok()?
 }
 
@@ -311,7 +436,8 @@ pub fn storage_get(key: &str) -> Option<String> {
 
 pub fn storage_set(key: &str, value: &str) -> Result<(), String> {
     let s = storage().ok_or(tr!("this browser keeps no storage for the site (private browsing?)"))?;
-    s.set_item(key, value).map_err(|_| tr!("the browser's storage for this site is full (documents with large images or sounds may not fit)").to_string())
+    s.set_item(key, value)
+        .map_err(|_| tr!("the browser's storage for this site is full (documents with large images or sounds may not fit)").to_string())
 }
 
 fn storage_remove(key: &str) {
@@ -371,7 +497,10 @@ impl BrowserSaver {
                 // The description last: a description always has its whole document.
                 let meta_json = serde_json::to_string(&meta).unwrap_or_default();
                 match storage_set(&doc_key(&self.id), &json).and_then(|()| storage_set(&meta_key(&self.id), &meta_json)) {
-                    Ok(()) => Outcome::Written { tag, stats: WriteStats { bytes: json.len() as u64, serialize_ms, write_ms: t.elapsed().as_secs_f64() * 1000.0 } },
+                    Ok(()) => Outcome::Written {
+                        tag,
+                        stats: WriteStats { bytes: json.len() as u64, serialize_ms, write_ms: t.elapsed().as_secs_f64() * 1000.0 },
+                    },
                     Err(error) => Outcome::Failed { tag, error },
                 }
             }
@@ -424,8 +553,13 @@ fn hold_lock(id: &str) {
 /// Asks the browser which sessions' tabs are open; the answer arrives asynchronously. Without
 /// Web Locks every other session counts as closed (its copy is offered; restoring is a copy).
 pub fn refresh_live() {
+    if EMBEDDED.get() {
+        LIVE.set(Some(Vec::new()));
+        return;
+    }
     LIVE.with(|l| *l.borrow_mut() = None);
-    let query = locks().and_then(|locks| method(&locks, "query").and_then(|q| q.call0(&locks).ok())).and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
+    let query =
+        locks().and_then(|locks| method(&locks, "query").and_then(|q| q.call0(&locks).ok())).and_then(|p| p.dyn_into::<js_sys::Promise>().ok());
     let Some(query) = query else {
         LIVE.with(|l| *l.borrow_mut() = Some(Vec::new()));
         return;
@@ -481,5 +615,10 @@ pub fn discard(id: &str) {
 /// Opens a page served beside the editor (the user guide) in a new tab.
 pub fn open_page(url: &str) -> Result<(), String> {
     let window = web_sys::window().ok_or_else(|| tr!("this page has no window").to_string())?;
+    let base = element(CANVAS_ID).and_then(|el| el.get_attribute("data-asset-base")).unwrap_or_default();
+    if EMBEDDED.get() && url.starts_with("guide/") && (!base.starts_with('/') || base.starts_with("//") || base.contains(['\\', '?', '#'])) {
+        return Err("invalid guide path".into());
+    }
+    let url = if EMBEDDED.get() && url.starts_with("guide/") { &format!("{}/{url}", base.trim_end_matches('/')) } else { url };
     window.open_with_url_and_target(url, "_blank").map(|_| ()).map_err(|_| tr!("the browser didn't open {url}", url = url).to_string())
 }
